@@ -1,0 +1,6 @@
+{
+  "name": "AutoReel AI",
+  "description": "AI Shorts & Reels Automation Control Center with live Gemini script generation and a standalone zero-cost GitHub Actions Python pipeline.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
