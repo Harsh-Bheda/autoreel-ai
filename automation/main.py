@@ -48,6 +48,7 @@ BUILD_DIR = REPO_ROOT / "build"
 FINAL_MP4 = BUILD_DIR / "final_short.mp4"
 
 GEMINI_MODEL = "gemini-3.5-flash-lite"
+GEMINI_FALLBACK_MODELS = ["gemini-3.5-flash-lite", "gemini-helium"]
 GEMINI_TTS_MODEL = "gemini-3.8-flash-lite-tts"
 CLOUDFLARE_FLUX_MODEL = "@cf/black-forest-labs/flux-1-schnell"
 META_GRAPH_VERSION = "v21.0"
@@ -125,6 +126,43 @@ def save_history_entry(entry: dict[str, Any]) -> None:
     HISTORY_PATH.write_text(json.dumps(history, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
+def _is_transient_gemini_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    markers = (
+        "503",
+        "unavailable",
+        "high demand",
+        "overloaded",
+        "429",
+        "resource_exhausted",
+        "500",
+        "502",
+        "504",
+        "internal",
+        "timeout",
+        "deadline",
+        "temporar",
+    )
+    return any(marker in msg for marker in markers)
+
+
+def _extract_json_object(raw_text: str) -> dict[str, Any]:
+    cleaned = raw_text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    return json.loads(cleaned)
+
+
+def _get_script_model_candidates() -> list[str]:
+    override = os.getenv("GEMINI_MODEL", "").strip()
+    candidates: list[str] = []
+    for name in [override, *GEMINI_FALLBACK_MODELS]:
+        if name and name not in candidates:
+            candidates.append(name)
+    return candidates
+
+
 def generate_script(niche: str, language: str, past_topics: list[str]) -> dict[str, Any]:
     api_key = require_env("GEMINI_API_KEY")
     client = genai.Client(api_key=api_key)
@@ -176,26 +214,46 @@ def generate_script(niche: str, language: str, past_topics: list[str]) -> dict[s
         "Return valid JSON matching the schema with exactly 5 scenes totaling ~95-120 spoken words."
     )
 
-    response = client.models.generate_content(
-        model=GEMINI_MODEL,
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            system_instruction=system_instruction,
-            response_mime_type="application/json",
-            response_schema=schema,
-        ),
-    )
+    errors: list[str] = []
+    candidates = _get_script_model_candidates()
+    max_attempts_per_model = 3
 
-    raw_text = (response.text or "").strip()
-    if not raw_text:
-        raise RuntimeError("Gemini returned an empty script response.")
+    for model_name in candidates:
+        for attempt in range(1, max_attempts_per_model + 1):
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        system_instruction=system_instruction,
+                        response_mime_type="application/json",
+                        response_schema=schema,
+                    ),
+                )
 
-    data = json.loads(raw_text)
-    scenes = data.get("scenes", [])
-    if len(scenes) != 5:
-        raise RuntimeError(f"Expected 5 scenes from Gemini, got {len(scenes)}.")
+                raw_text = (response.text or "").strip()
+                if not raw_text:
+                    raise RuntimeError(f"Gemini ({model_name}) returned an empty script response.")
 
-    return data
+                data = _extract_json_object(raw_text)
+                scenes = data.get("scenes", [])
+                if len(scenes) != 5:
+                    raise RuntimeError(f"Expected 5 scenes from Gemini ({model_name}), got {len(scenes)}.")
+
+                if model_name != GEMINI_MODEL:
+                    print(f"Script generated using fallback model: {model_name}")
+                return data
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{model_name} (attempt {attempt}/{max_attempts_per_model}): {exc}")
+                print(f"  -> Script generation failed on {model_name} (attempt {attempt}/{max_attempts_per_model}): {exc}")
+                if not _is_transient_gemini_error(exc):
+                    break
+                if attempt < max_attempts_per_model:
+                    delay = 4 * (2 ** (attempt - 1))
+                    print(f"  -> Retrying {model_name} in {delay}s...")
+                    time.sleep(delay)
+
+    raise RuntimeError("All Gemini script models failed:\n- " + "\n- ".join(errors))
 
 
 def generate_cloudflare_image(prompt: str, output_path: Path, account_id: str, api_token: str) -> None:

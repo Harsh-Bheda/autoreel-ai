@@ -153,31 +153,37 @@ async function readHistoryFile(): Promise<Array<{
     .filter((entry): entry is NonNullable<typeof entry> => entry !== null);
 }
 
+const FALLBACK_MODELS = [MODEL_NAME, 'gemini-helium'];
+
 async function callGeminiWithRetry(prompt: string, systemInstruction: string) {
-  const maxAttempts = 2;
+  const maxAttemptsPerModel = 2;
   let lastError: unknown;
 
-  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-    try {
-      return await ai.interactions.create({
-        model: MODEL_NAME,
-        input: prompt,
-        system_instruction: systemInstruction,
-        store: false,
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: SCRIPT_RESPONSE_SCHEMA,
-        },
-      });
-    } catch (err) {
-      lastError = err;
-      const msg = err instanceof Error ? err.message : String(err);
-      const isTransient = /429|500|502|503|504|temporar|timeout/i.test(msg);
-      if (!isTransient || attempt === maxAttempts) {
-        throw err;
+  for (const model of FALLBACK_MODELS) {
+    for (let attempt = 1; attempt <= maxAttemptsPerModel; attempt += 1) {
+      try {
+        return await ai.interactions.create({
+          model,
+          input: prompt,
+          system_instruction: systemInstruction,
+          store: false,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: SCRIPT_RESPONSE_SCHEMA,
+          },
+        });
+      } catch (err) {
+        lastError = err;
+        const msg = err instanceof Error ? err.message : String(err);
+        const isTransient = /429|500|502|503|504|unavailable|high demand|overloaded|temporar|timeout/i.test(msg);
+        if (!isTransient) {
+          throw err;
+        }
+        if (attempt < maxAttemptsPerModel) {
+          await new Promise((resolve) => setTimeout(resolve, 1000 * attempt));
+        }
       }
-      await new Promise((resolve) => setTimeout(resolve, 600 * attempt));
     }
   }
 
