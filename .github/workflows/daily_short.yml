@@ -84,7 +84,7 @@ jobs:
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r automation/requirements.txt
+          pip install --upgrade -r automation/requirements.txt
 
       - name: Run AutoReel AI automation engine
         run: python automation/main.py

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import inspect
 import json
 import os
 import re
@@ -47,12 +48,37 @@ BUILD_DIR = REPO_ROOT / "build"
 FINAL_MP4 = BUILD_DIR / "final_short.mp4"
 
 GEMINI_MODEL = "gemini-3.5-flash-lite"
+GEMINI_TTS_MODEL = "gemini-3.8-flash-lite-tts"
 CLOUDFLARE_FLUX_MODEL = "@cf/black-forest-labs/flux-1-schnell"
 META_GRAPH_VERSION = "v21.0"
 VIDEO_WIDTH = 1080
 VIDEO_HEIGHT = 1920
 VIDEO_FPS = 30
 WORDS_PER_CAPTION = 3
+
+FALLBACK_EDGE_VOICES: dict[str, list[str]] = {
+    "english": [
+        "en-US-AndrewNeural",
+        "en-US-GuyNeural",
+        "en-US-ChristopherNeural",
+        "en-US-AriaNeural",
+        "en-US-SteffanNeural",
+    ],
+    "hindi": [
+        "hi-IN-MadhurNeural",
+        "hi-IN-SwaraNeural",
+    ],
+    "gujarati": [
+        "gu-IN-NiranjanNeural",
+        "gu-IN-DhwaniNeural",
+    ],
+}
+
+LANGUAGE_META: dict[str, dict[str, str]] = {
+    "english": {"locale": "en-US", "gtts": "en", "gemini_voice": "Charon"},
+    "hindi": {"locale": "hi-IN", "gtts": "hi", "gemini_voice": "Charon"},
+    "gujarati": {"locale": "gu-IN", "gtts": "gu", "gemini_voice": "Charon"},
+}
 
 
 def env_bool(name: str, default: bool = True) -> bool:
@@ -209,9 +235,211 @@ def generate_cloudflare_image(prompt: str, output_path: Path, account_id: str, a
     raise RuntimeError(f"Cloudflare Flux image generation failed: {last_err}")
 
 
+def build_edge_voice_candidates(primary_voice: str, language: str) -> list[str]:
+    lang_key = language.strip().lower()
+    if lang_key not in FALLBACK_EDGE_VOICES:
+        if primary_voice.lower().startswith("hi-"):
+            lang_key = "hindi"
+        elif primary_voice.lower().startswith("gu-"):
+            lang_key = "gujarati"
+        else:
+            lang_key = "english"
+
+    candidates = [primary_voice.strip()]
+    for backup in FALLBACK_EDGE_VOICES[lang_key]:
+        if backup not in candidates:
+            candidates.append(backup)
+    return candidates
+
+
+def get_language_meta(language: str, voice: str) -> dict[str, str]:
+    lang_key = language.strip().lower()
+    if lang_key in LANGUAGE_META:
+        return LANGUAGE_META[lang_key]
+    if voice.lower().startswith("hi-"):
+        return LANGUAGE_META["hindi"]
+    if voice.lower().startswith("gu-"):
+        return LANGUAGE_META["gujarati"]
+    return LANGUAGE_META["english"]
+
+
+def _build_edge_communicate(text: str, voice: str) -> edge_tts.Communicate:
+    kwargs: dict[str, Any] = {"text": text, "voice": voice}
+    params = inspect.signature(edge_tts.Communicate.__init__).parameters
+    if "max_retries" in params:
+        kwargs["max_retries"] = 4
+    if "retry_delay" in params:
+        kwargs["retry_delay"] = 2.0
+    return edge_tts.Communicate(**kwargs)
+
+
 async def synthesize_voiceover(text: str, voice: str, output_path: Path) -> None:
-    communicate = edge_tts.Communicate(text=text, voice=voice)
+    if output_path.exists():
+        output_path.unlink()
+    communicate = _build_edge_communicate(text, voice)
     await communicate.save(str(output_path))
+    if not output_path.exists() or output_path.stat().st_size < 1000:
+        raise RuntimeError(f"edge-tts produced empty or truncated audio for voice {voice}.")
+
+
+def synthesize_gemini_tts(text: str, language: str, voice: str, output_path: Path) -> None:
+    api_key = require_env("GEMINI_API_KEY")
+    meta = get_language_meta(language, voice)
+    url = "https://generativelanguage.googleapis.com/v1beta/interactions"
+    headers = {
+        "Content-Type": "application/json",
+        "x-goog-api-key": api_key,
+    }
+    payload = {
+        "model": GEMINI_TTS_MODEL,
+        "input": [
+            {
+                "type": "text",
+                "text": text,
+                "annotations": [
+                    {
+                        "type": "speech_metadata",
+                        "style": "Clear, engaging short-form video narrator",
+                    }
+                ],
+            }
+        ],
+        "response_format": {"type": "audio"},
+        "generation_config": {
+            "speech_config": [
+                {
+                    "language": meta["locale"],
+                    "voice": meta["gemini_voice"],
+                }
+            ]
+        },
+        "store": False,
+    }
+
+    resp = requests.post(url, headers=headers, json=payload, timeout=90)
+    resp.raise_for_status()
+    data = resp.json()
+
+    audio_b64 = None
+    output_audio = data.get("output_audio")
+    if isinstance(output_audio, dict) and output_audio.get("data"):
+        audio_b64 = output_audio["data"]
+    if not audio_b64:
+        for step in data.get("steps", []):
+            if not isinstance(step, dict):
+                continue
+            for block in step.get("content", []):
+                if isinstance(block, dict) and block.get("type") == "audio" and block.get("data"):
+                    audio_b64 = block["data"]
+                    break
+            if audio_b64:
+                break
+
+    if not audio_b64:
+        raise RuntimeError("Gemini TTS response did not include audio data.")
+
+    temp_wav = output_path.with_suffix(".wav")
+    try:
+        temp_wav.write_bytes(base64.b64decode(audio_b64))
+        run_cmd(
+            [
+                "ffmpeg",
+                "-y",
+                "-i",
+                str(temp_wav),
+                "-codec:a",
+                "libmp3lame",
+                "-qscale:a",
+                "2",
+                str(output_path),
+            ]
+        )
+    finally:
+        if temp_wav.exists():
+            temp_wav.unlink()
+
+    if not output_path.exists() or output_path.stat().st_size < 1000:
+        raise RuntimeError("Gemini TTS conversion produced an empty MP3.")
+
+
+def synthesize_gtts(text: str, language: str, voice: str, output_path: Path) -> None:
+    from gtts import gTTS  # type: ignore[import-untyped]
+
+    meta = get_language_meta(language, voice)
+    if output_path.exists():
+        output_path.unlink()
+    tts = gTTS(text=text, lang=meta["gtts"], slow=False)
+    tts.save(str(output_path))
+    if not output_path.exists() or output_path.stat().st_size < 1000:
+        raise RuntimeError("gTTS produced an empty MP3.")
+
+
+def generate_voiceover_with_fallback(
+    text: str,
+    primary_voice: str,
+    language: str,
+    output_path: Path,
+    preferred_provider: str | None = None,
+    preferred_edge_voice: str | None = None,
+) -> tuple[str, str]:
+    """Generate voiceover MP3 with resilient fallback chain.
+
+    Returns (provider_used, edge_voice_used) so subsequent scenes stay consistent.
+    """
+    errors: list[str] = []
+
+    if preferred_provider == "gemini":
+        try:
+            synthesize_gemini_tts(text, language, primary_voice, output_path)
+            return ("gemini", primary_voice)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"gemini-tts: {exc}")
+
+    if preferred_provider == "gtts":
+        try:
+            synthesize_gtts(text, language, primary_voice, output_path)
+            return ("gtts", primary_voice)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"gtts: {exc}")
+
+    if preferred_provider in (None, "edge"):
+        candidates = build_edge_voice_candidates(preferred_edge_voice or primary_voice, language)
+        # Keep attempts bounded on blocked datacenter IPs so we fall back quickly
+        max_voices = 2 if preferred_provider is None else len(candidates)
+        for candidate in candidates[:max_voices]:
+            attempts = 2 if candidate == (preferred_edge_voice or primary_voice) else 1
+            for attempt in range(1, attempts + 1):
+                try:
+                    asyncio.run(synthesize_voiceover(text, candidate, output_path))
+                    if candidate != primary_voice:
+                        print(f"  -> Used backup edge-tts voice: {candidate}")
+                    return ("edge", candidate)
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"edge-tts[{candidate}#{attempt}]: {exc}")
+                    print(f"  -> edge-tts failed ({candidate}, attempt {attempt}/{attempts}): {exc}")
+                    if output_path.exists():
+                        output_path.unlink()
+                    time.sleep(2.0 * attempt)
+
+    if preferred_provider != "gemini":
+        print("  -> Falling back to Gemini TTS (gemini-3.8-flash-lite-tts)...")
+        try:
+            synthesize_gemini_tts(text, language, primary_voice, output_path)
+            return ("gemini", primary_voice)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"gemini-tts: {exc}")
+            print(f"  -> Gemini TTS fallback failed: {exc}")
+
+    if preferred_provider != "gtts":
+        print("  -> Falling back to gTTS...")
+        try:
+            synthesize_gtts(text, language, primary_voice, output_path)
+            return ("gtts", primary_voice)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"gtts: {exc}")
+            print(f"  -> gTTS fallback failed: {exc}")
+
+    raise RuntimeError("All TTS providers failed:\n- " + "\n- ".join(errors))
 
 
 def run_cmd(cmd: list[str]) -> subprocess.CompletedProcess[str]:
@@ -616,6 +844,8 @@ def main() -> int:
 
     scene_entries: list[tuple[str, float]] = []
     clip_paths: list[Path] = []
+    active_tts_provider: str | None = None
+    active_edge_voice: str | None = None
 
     for idx, scene in enumerate(script["scenes"], start=1):
         narration = scene["narration"].strip()
@@ -628,8 +858,20 @@ def main() -> int:
         print(f"[Scene {idx}/5] Generating 9:16 image via Cloudflare Flux Schnell...")
         generate_cloudflare_image(image_prompt, image_path, cf_account_id, cf_api_token)
 
-        print(f"[Scene {idx}/5] Generating voiceover via edge-tts ({voice})...")
-        asyncio.run(synthesize_voiceover(narration, voice, audio_path))
+        label = active_tts_provider or f"edge-tts ({voice})"
+        print(f"[Scene {idx}/5] Generating voiceover via {label}...")
+        active_tts_provider, active_edge_voice = generate_voiceover_with_fallback(
+            text=narration,
+            primary_voice=voice,
+            language=language,
+            output_path=audio_path,
+            preferred_provider=active_tts_provider,
+            preferred_edge_voice=active_edge_voice,
+        )
+
+        # Gentle pause between edge-tts requests to avoid burst throttling on CI runners
+        if active_tts_provider == "edge" and idx < 5:
+            time.sleep(1.2)
 
         duration = get_audio_duration(audio_path)
         print(f"[Scene {idx}/5] Voiceover duration: {duration:.2f}s — rendering zoompan clip...")
