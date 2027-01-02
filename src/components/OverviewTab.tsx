@@ -479,7 +479,7 @@ export function OverviewTab({
           <div>
             <div className="font-semibold text-[#F1F3F7] mb-1">02. Visuals, Voice &amp; FFmpeg</div>
             <p className="text-[#8B96A8] leading-relaxed">
-              Generates 9:16 frames with Cloudflare Flux Schnell, narrates via Edge TTS, adds alternating zoompan motion, and burns bold 3-word uppercase captions.
+              Generates 9:16 frames with Cloudflare Flux Schnell, narrates via Edge TTS (with Gemini/gTTS fallback), and renders clean H.264/AAC zoompan video.
             </p>
           </div>
           <div>

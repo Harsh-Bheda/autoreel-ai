@@ -7,8 +7,8 @@ Stages:
 2. Call Gemini API (gemini-3.5-flash-lite) in JSON mode for a 5-scene vertical script.
 3. Generate 5 vertical 9:16 images via Cloudflare Workers AI (@cf/black-forest-labs/flux-1-schnell).
 4. Synthesize voiceover MP3 per scene with edge-tts and measure exact duration via ffprobe.
-5. Render 1080x1920 30fps clips with alternating FFmpeg zoompan motion, concatenate them,
-   and burn centered bold uppercase SRT captions (3 words at a time) into build/final_short.mp4.
+5. Render 1080x1920 30fps clips with alternating FFmpeg zoompan motion and concatenate them
+   into build/final_short.mp4 (no burned-in captions).
 6. If DRY_RUN=true, exit cleanly after rendering so the MP4 artifact can be previewed.
 7. If DRY_RUN=false:
    - Upload to YouTube Shorts via YouTube Data API v3 (privacyStatus="public").
@@ -622,9 +622,8 @@ def render_scene_clip(
     )
 
 
-def concatenate_and_burn_captions(
+def concatenate_clips(
     clip_paths: list[Path],
-    srt_path: Path,
     output_path: Path,
 ) -> None:
     concat_list = BUILD_DIR / "concat.txt"
@@ -633,7 +632,6 @@ def concatenate_and_burn_captions(
         encoding="utf-8",
     )
 
-    raw_concat = BUILD_DIR / "merged_raw.mp4"
     run_cmd(
         [
             "ffmpeg",
@@ -644,39 +642,6 @@ def concatenate_and_burn_captions(
             "0",
             "-i",
             str(concat_list),
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-crf",
-            "20",
-            "-pix_fmt",
-            "yuv420p",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "192k",
-            str(raw_concat),
-        ]
-    )
-
-    # Escape path for FFmpeg subtitles filter
-    escaped_srt = srt_path.resolve().as_posix().replace(":", r"\:")
-    subtitle_style = (
-        "FontName=DejaVu Sans,FontSize=20,Bold=1,"
-        "PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,"
-        "BorderStyle=1,Outline=3,Shadow=1,"
-        "Alignment=5,MarginL=80,MarginR=80,MarginV=0"
-    )
-
-    run_cmd(
-        [
-            "ffmpeg",
-            "-y",
-            "-i",
-            str(raw_concat),
-            "-vf",
-            f"subtitles='{escaped_srt}':force_style='{subtitle_style}'",
             "-c:v",
             "libx264",
             "-preset",
@@ -944,10 +909,8 @@ def main() -> int:
         scene_entries.append((narration, duration))
         clip_paths.append(clip_path)
 
-    srt_path = BUILD_DIR / "captions.srt"
-    build_chunked_srt(scene_entries, srt_path)
-    concatenate_and_burn_captions(clip_paths, srt_path, FINAL_MP4)
-    print(f"Rendered final video: {FINAL_MP4} ({FINAL_MP4.stat().st_size} bytes)")
+    concatenate_clips(clip_paths, FINAL_MP4)
+    print(f"Rendered final video (no captions): {FINAL_MP4} ({FINAL_MP4.stat().st_size} bytes)")
 
     if dry_run:
         print("DRY_RUN=true — skipping uploads and history update. Preview MP4 is ready.")
